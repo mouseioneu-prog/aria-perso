@@ -1,0 +1,185 @@
+name: Compiler Aria (version personnelle)
+
+# Lancement manuel : onglet Actions > "Compiler Aria (version personnelle)" > Run workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Aria 1.8.0 (50), commit du 21 decembre 2026
+  ARIA_COMMIT: 9611ad43ecfa795ce094f4360f4b83f9aaa82b9c
+  SWIFT_VERSION: "6.4.1"
+  SKIP_VERSION: "1.9.16"
+  SKIP_SHA256: 080c808d6c3b7d0fb64e0ae7c979867e7328bcbe445247cf92f741aed93e5bfe
+  QT_VERSION: "6.11.1"
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 330
+    steps:
+      - name: Telecharger le code d'Aria
+        uses: actions/checkout@v6
+        with:
+          repository: hdi200/aria
+          ref: ${{ env.ARIA_COMMIT }}
+
+      - name: Liberer de l'espace disque
+        run: |
+          df -h /
+          keep="$(realpath "$(xcode-select -p)/../..")"
+          for x in /Applications/Xcode*.app; do
+            [ -e "$x" ] || continue
+            [ "$(realpath "$x")" = "$keep" ] || sudo rm -rf "$x"
+          done
+          rm -rf "$ANDROID_HOME"/ndk/28.* "$ANDROID_HOME"/ndk/29.*
+          df -h /
+          xcodebuild -version
+          xcrun swift --version
+
+      - name: Banque de sons
+        run: |
+          f=MuseReaderiOS/MuseReaderiOS/Resources/MuseScore_General.sf2
+          sum="$(sed -n 's/^oid sha256://p' "$f")"
+          test -n "$sum"
+          git lfs install --local
+          git lfs pull --include="$f" || echo "Git LFS indisponible, passage au miroir MuseScore"
+          if ! echo "$sum  $f" | shasum -a 256 -c -; then
+            rm -f "$f"
+            curl -fL --retry 5 -o "$f" https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2
+            echo "$sum  $f" | shasum -a 256 -c -
+          fi
+
+      - name: Modification personnelle (GPLv3)
+        run: |
+          python3 - <<'PY'
+          def change(path, old, new):
+              s = open(path, encoding="utf8").read()
+              assert s.count(old) == 1, f"{path}: motif trouve {s.count(old)} fois"
+              open(path, "w", encoding="utf8").write(s.replace(old, new))
+          # bibliotheque sans limite
+          change("MuseReaderiOS/MuseReaderiOS/Models/LibraryAccessPolicy.swift",
+                 "        return .free\n    }", "        return .unlimited(.purchased)\n    }")
+          # identifiant et nom distincts : s'installe a cote de la version du Play Store
+          change("MuseReaderAndroid/Aria/Skip.env",
+                 "ANDROID_APPLICATION_ID = com.hdi200.ariascore\n",
+                 "ANDROID_APPLICATION_ID = com.hdi200.ariascore.perso\n")
+          change("MuseReaderAndroid/Aria/Android/app/src/main/AndroidManifest.xml",
+                 'android:label="Aria"', 'android:label="Aria perso"')
+          PY
+          git diff --stat
+
+      - name: Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Gradle 9.8.1
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "9.8.1"
+
+      - name: Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: SDK Android
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdk" --licenses >/dev/null || true
+          "$sdk" "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION"
+
+      - name: Qt
+        run: |
+          python -m pip install "aqtinstall==3.3.0"
+          python -m aqt install-qt all_os android "$QT_VERSION" android_arm64_v8a --outputdir "$HOME/Qt/android"
+          python -m aqt install-qt mac desktop "$QT_VERSION" clang_64 --outputdir "$HOME/Qt/android"
+          test -f "$HOME/Qt/android/$QT_VERSION/android_arm64_v8a/jar/Qt6Android.jar"
+          test -d "$HOME/Qt/android/$QT_VERSION/macos/lib/cmake/Qt6"
+
+      - name: Moteur de partitions deja compile ?
+        id: engine
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            build-aria-android-arm64/jniLibs
+            build-aria-android-arm64/engine/libaria_engine.so
+          key: aria-engine-${{ env.ARIA_COMMIT }}
+
+      - name: Compiler le moteur de partitions
+        if: steps.engine.outputs.cache-hit != 'true'
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+          export QT_ANDROID="$HOME/Qt/android/$QT_VERSION/android_arm64_v8a"
+          export QT_HOST="$HOME/Qt/android/$QT_VERSION/macos"
+          MuseReaderAndroid/scripts/build-render-core.sh
+          MuseReaderAndroid/scripts/build-engine.sh
+
+      - name: Conserver le moteur pour un prochain essai
+        if: steps.engine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            build-aria-android-arm64/jniLibs
+            build-aria-android-arm64/engine/libaria_engine.so
+          key: aria-engine-${{ env.ARIA_COMMIT }}
+
+      - name: Skip et Swift pour Android
+        run: |
+          brew install swiftly
+          swiftly init --skip-install --assume-yes
+          curl -fL --retry 5 -o "$RUNNER_TEMP/skip.zip" \
+            "https://github.com/skiptools/skip/releases/download/$SKIP_VERSION/skip-macos.zip"
+          echo "$SKIP_SHA256  $RUNNER_TEMP/skip.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/skip.zip" -d "$RUNNER_TEMP/skip"
+          bin="$RUNNER_TEMP/skip/skip.artifactbundle/macos"
+          chmod +x "$bin/skip"
+          echo "$bin" >> "$GITHUB_PATH"
+          unset ANDROID_NDK_ROOT
+          "$bin/skip" version
+          "$bin/skip" android sdk install --version "$SWIFT_VERSION"
+          df -h /
+
+      - name: Dependances Swift
+        run: |
+          MuseReaderAndroid/scripts/link-ios-sources.sh
+          xcrun swift package --package-path MuseReaderAndroid/Aria resolve
+          git diff --stat -- MuseReaderAndroid/Aria/Package.resolved
+          test -d MuseReaderAndroid/Aria/.build/checkouts/ScoreScanner/Sources/ScannerCore/Resources/Models
+
+      - name: Compiler l'application
+        working-directory: MuseReaderAndroid/Aria/Android
+        run: |
+          # Swift 6.4 doit utiliser le NDK installe par Skip, pas celui de la machine
+          unset ANDROID_NDK ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK_LATEST_HOME
+          export SKIP_COMMAND_OVERRIDE="$PWD/../../scripts/skip-arm64-only.sh"
+          gradle :app:assembleDebug --stacktrace
+          gradle --stop
+
+      - name: Controler l'APK
+        run: |
+          apk=MuseReaderAndroid/Aria/.build/Android/app/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -E "^package|application-label:|native-code" "$RUNNER_TEMP/badging.txt"
+          grep -q "name='com.hdi200.ariascore.perso'" "$RUNNER_TEMP/badging.txt"
+          unzip -l "$apk" > "$RUNNER_TEMP/contenu.txt"
+          grep "lib/arm64-v8a/libaria_engine.so" "$RUNNER_TEMP/contenu.txt"
+          grep "MuseScore_General.sf2" "$RUNNER_TEMP/contenu.txt"
+          cp "$apk" "$RUNNER_TEMP/Aria-perso.apk"
+
+      - name: Mettre l'APK a disposition
+        uses: actions/upload-artifact@v6
+        with:
+          name: Aria-perso
+          path: ${{ runner.temp }}/Aria-perso.apk
+          if-no-files-found: error
+          retention-days: 7
